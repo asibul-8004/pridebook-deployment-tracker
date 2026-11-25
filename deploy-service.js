@@ -166,37 +166,81 @@ async function checkDeployability({ client, frontend_tag, backend_tag }) {
   return res;
 }
 
+// In-memory cache for available release tags (30s TTL to prevent GitHub rate-limiting)
+let cachedReleaseTags = null;
+let cachedReleaseTagsAt = 0;
+
 /**
- * Fetch available release tags for Frontend and Backend
+ * Fetch available release tags for Frontend and Backend directly from GitHub
+ * @param {string} token GitHub Token
+ * @param {boolean} forceRefresh Ignore cache if true
  */
-async function getReleaseTags(token) {
+async function getReleaseTags(token, forceRefresh = false) {
+  const now = Date.now();
+  if (!forceRefresh && cachedReleaseTags && (now - cachedReleaseTagsAt < 30000)) {
+    return cachedReleaseTags;
+  }
+
   const fRepo = getEnv('GITHUB_FRONTEND_REPO') || getEnv('GITHUB_REPO') || 'pride-erp-local/pride-erp-frontend';
   const bRepo = getEnv('GITHUB_BACKEND_REPO') || (getEnv('GITHUB_REPO') ? getEnv('GITHUB_REPO').replace(/-frontend$/, '-backend') : '') || 'pride-erp-local/pride-erp-backend';
   const headers = getHeaders(token);
 
-  async function fetchTags(repo) {
+  async function fetchTagsAndReleases(repo) {
+    let tags = [];
+    // 1. Try releases first (preserves GitHub Release publication order)
     try {
-      const res = await fetch(`https://api.github.com/repos/${repo}/tags?per_page=15`, { headers });
-      if (!res.ok) return [];
-      const data = await res.json();
-      return (Array.isArray(data) ? data : [])
-        .map(t => t.name)
-        .filter(n => /^v[0-9]+\.[0-9]+/.test(n));
+      const relRes = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=15`, { headers });
+      if (relRes.ok) {
+        const relData = await relRes.json();
+        if (Array.isArray(relData)) {
+          tags = relData
+            .map(r => r.tag_name)
+            .filter(n => typeof n === 'string' && /^v[0-9]+\.[0-9]+/.test(n));
+        }
+      }
+    } catch (_) {}
+
+    // 2. Fetch tags to catch any tags created without a formal GitHub Release
+    try {
+      const tagRes = await fetch(`https://api.github.com/repos/${repo}/tags?per_page=15`, { headers });
+      if (tagRes.ok) {
+        const tagData = await tagRes.json();
+        if (Array.isArray(tagData)) {
+          const rawTags = tagData
+            .map(t => t.name)
+            .filter(n => typeof n === 'string' && /^v[0-9]+\.[0-9]+/.test(n));
+          for (const t of rawTags) {
+            if (!tags.includes(t)) tags.push(t);
+          }
+        }
+      }
     } catch (e) {
       console.warn(`[Deploy Service] Could not fetch tags for ${repo}:`, e.message);
-      return [];
     }
+
+    return tags;
   }
 
   const [frontendTags, backendTags] = await Promise.all([
-    fetchTags(fRepo),
-    fetchTags(bRepo)
+    fetchTagsAndReleases(fRepo),
+    fetchTagsAndReleases(bRepo)
   ]);
 
-  return {
-    frontend: frontendTags.length ? frontendTags : ['v1.42.0', 'v1.41.0', 'v1.40.0', 'v1.39.1'],
-    backend: backendTags.length ? backendTags : ['v2.10.2', 'v2.10.1', 'v2.10.0', 'v2.9.0']
+  const fList = frontendTags.length ? frontendTags : ['v1.65.0', 'v1.64.0', 'v1.63.0', 'v1.62.0'];
+  const bList = backendTags.length ? backendTags : ['v2.47.3', 'v2.47.2', 'v2.47.1', 'v2.47.0'];
+
+  const result = {
+    frontend: fList,
+    backend: bList,
+    latest: {
+      frontend: fList[0] || 'v1.65.0',
+      backend: bList[0] || 'v2.47.3'
+    }
   };
+
+  cachedReleaseTags = result;
+  cachedReleaseTagsAt = now;
+  return result;
 }
 
 /**

@@ -1133,6 +1133,14 @@
             opt.value = tag;
             bList.appendChild(opt);
           });
+
+          // Dynamically suggest the latest Git release versions in placeholders
+          const fTop = data.latest?.frontend || data.tags.frontend?.[0];
+          const bTop = data.latest?.backend || data.tags.backend?.[0];
+          const fInput = document.getElementById('frontendVersion');
+          const bInput = document.getElementById('backendVersion');
+          if (fInput && fTop) fInput.placeholder = `e.g. ${fTop}`;
+          if (bInput && bTop) bInput.placeholder = `e.g. ${bTop}`;
         }
       } catch (e) {
         console.warn('Failed to fetch tags:', e);

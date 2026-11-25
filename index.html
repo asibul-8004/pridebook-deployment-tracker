@@ -1307,8 +1307,8 @@
             </svg>
           </div>
           <div class="stat-details">
-            <div class="stat-val" id="statStageVersion" style="font-size: 1.05rem;">--</div>
-            <div class="stat-lbl">Stage Releases (F / B)</div>
+            <div class="stat-val" id="statStageVersion" style="font-size: 1.05rem;" title="Latest Git Releases from GitHub">--</div>
+            <div class="stat-lbl" id="statStageVersionLabel">Latest Git Releases (F / B)</div>
           </div>
         </div>
       </div>
@@ -1520,6 +1520,7 @@
     let dbDeployments = [];
     let mergedHistory = [];
     let normalizedClients = [];
+    let latestGitReleases = null;
     let autoRefreshTimer = null;
 
     // Initialize UI
@@ -1527,6 +1528,7 @@
       applyTheme(config.theme);
       setClientView('table'); // Ensure table/list view by default
       setupAutoRefresh();
+      fetchLatestGitReleases();
       fetchDeployments();
     });
 
@@ -1650,6 +1652,27 @@
       });
     }
 
+    // Fetch latest Git release versions directly from GitHub tags API
+    async function fetchLatestGitReleases(forceRefresh = false) {
+      try {
+        const res = await fetch(`/api/deploy/tags?sync=${forceRefresh ? 'true' : 'false'}&t=${Date.now()}`);
+        if (res.ok) {
+          const data = await res.json();
+          const fTag = data.latest?.frontend || data.tags?.frontend?.[0];
+          const bTag = data.latest?.backend || data.tags?.backend?.[0];
+          if (fTag || bTag) {
+            latestGitReleases = {
+              frontend: fTag || '--',
+              backend: bTag || '--'
+            };
+            renderMetrics();
+          }
+        }
+      } catch (e) {
+        console.warn('Failed to fetch latest git releases:', e);
+      }
+    }
+
     // Central Fetch & Sync Logic (syncs live with DB & GitHub on refresh)
     async function fetchDeployments(isManual = false) {
       const syncDot = document.getElementById('syncDot');
@@ -1676,6 +1699,11 @@
         }
 
         const json = await res.json();
+
+        // Update latest Git release tags if returned by API
+        if (json.latest_git && (json.latest_git.frontend || json.latest_git.backend)) {
+          latestGitReleases = json.latest_git;
+        }
 
         // Unified Database Response: data (SA_DEPLOYMENT_TRACKER) + history (SA_DEPLOYMENT_TRACKER_DTL)
         if (json.success && Array.isArray(json.data)) {
@@ -1712,6 +1740,7 @@
     }
 
     function manualRefresh() {
+      fetchLatestGitReleases(true);
       fetchDeployments(true);
     }
 
@@ -1752,7 +1781,9 @@
 
       const statStage = document.getElementById('statStageVersion');
       if (statStage) {
-        statStage.innerHTML = `F: <strong>${escapeHtml(stageVerF)}</strong> &bull; B: <strong>${escapeHtml(stageVerB)}</strong>`;
+        const displayF = (latestGitReleases && latestGitReleases.frontend && latestGitReleases.frontend !== '--') ? latestGitReleases.frontend : stageVerF;
+        const displayB = (latestGitReleases && latestGitReleases.backend && latestGitReleases.backend !== '--') ? latestGitReleases.backend : stageVerB;
+        statStage.innerHTML = `F: <strong>${escapeHtml(displayF)}</strong> &bull; B: <strong>${escapeHtml(displayB)}</strong>`;
       }
 
       const clientBadge = document.getElementById('clientCountBadge');
@@ -2267,7 +2298,9 @@
         heroTitle.innerText = 'All Clients Deployment History';
         heroActiveClient.innerText = 'ALL';
         const activeStage = dbDeployments.find(c => (c.client_name || '').toLowerCase() === 'stage');
-        heroActiveVer.innerText = activeStage ? `F: ${activeStage.frontend_version} | B: ${activeStage.backend_version}` : '--';
+        const heroF = (latestGitReleases && latestGitReleases.frontend && latestGitReleases.frontend !== '--') ? latestGitReleases.frontend : (activeStage ? activeStage.frontend_version : '--');
+        const heroB = (latestGitReleases && latestGitReleases.backend && latestGitReleases.backend !== '--') ? latestGitReleases.backend : (activeStage ? activeStage.backend_version : '--');
+        heroActiveVer.innerText = `F: ${heroF} | B: ${heroB}`;
         heroSubtext.innerText = `Unified timeline of release deployments across all ${dbDeployments.length || 6} target client boxes`;
       } else {
         const cName = config.historySelectedClient.toUpperCase();

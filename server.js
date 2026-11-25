@@ -193,6 +193,10 @@ const server = http.createServer(async (req, res) => {
           rows = rows.filter(r => (r.client_name || '').toLowerCase() === clientFilter.toLowerCase());
         }
 
+        // Fetch latest Git release versions (vX.Y.Z)
+        const tagsData = await deployService.getReleaseTags(GITHUB_TOKEN, forceSync).catch(() => null);
+        const latestGit = tagsData ? (tagsData.latest || { frontend: tagsData.frontend?.[0], backend: tagsData.backend?.[0] }) : null;
+
         res.writeHead(200, {
           'Content-Type': 'application/json',
           'Cache-Control': 'no-cache, no-store, must-revalidate'
@@ -204,6 +208,7 @@ const server = http.createServer(async (req, res) => {
           count: rows.length,
           deployable_count: rows.filter(r => r.is_deployable_to_client === 0).length,
           issue_count: rows.filter(r => r.is_deployable_to_client === 1).length,
+          latest_git: latestGit,
           data: rows,
           history: result.history || [],
           synced_at: result.synced_at
@@ -456,12 +461,20 @@ const server = http.createServer(async (req, res) => {
   // GET /api/deploy/tags - Available release tags from both repos
   if (pathname === '/api/deploy/tags' && req.method === 'GET') {
     try {
-      const tags = await deployService.getReleaseTags(GITHUB_TOKEN);
+      const forceRefresh = parsedUrl.searchParams.get('sync') === 'true' || parsedUrl.searchParams.get('sync') === '1';
+      const tags = await deployService.getReleaseTags(GITHUB_TOKEN, forceRefresh);
       res.writeHead(200, {
         'Content-Type': 'application/json',
         'Cache-Control': 'no-cache, no-store, must-revalidate'
       });
-      res.end(JSON.stringify({ success: true, tags }));
+      res.end(JSON.stringify({
+        success: true,
+        tags,
+        latest: tags.latest || {
+          frontend: tags.frontend?.[0] || 'v1.65.0',
+          backend: tags.backend?.[0] || 'v2.47.3'
+        }
+      }));
     } catch (err) {
       res.writeHead(500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ success: false, error: err.message }));

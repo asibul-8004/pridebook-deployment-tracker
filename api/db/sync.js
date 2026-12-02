@@ -11,13 +11,14 @@ module.exports = async (req, res) => {
 
   try {
     const token = process.env.GITHUB_TOKEN || '';
-    const syncedRows = await db.syncDatabaseFromGitHub(token);
+    const syncResult = await db.syncDatabaseFromGitHub(token);
     res.setHeader('Content-Type', 'application/json');
     return res.status(200).json({
       success: true,
-      message: `Synchronized with GitHub into ${db.getActiveDbType()} successfully`,
-      count: syncedRows.length,
-      data: syncedRows
+      message: `Synchronized Stage history with GitHub into ${db.getActiveDbType()} successfully`,
+      count: syncResult.count,
+      data: syncResult.data,
+      history: syncResult.history
     });
   } catch (err) {
     res.setHeader('Content-Type', 'application/json');

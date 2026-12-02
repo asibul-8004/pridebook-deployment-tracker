@@ -282,6 +282,7 @@ async function getDeploymentHistory(clientFilter) {
             if (!r.backend_version || r.backend_version === 'unknown') r.backend_version = otherB.backend_version;
             r.backend_deployed_at = otherB.event_time || otherB.backend_deployed_at;
             r.backend_run_id = otherB.run_id;
+            if (Number(otherB.is_backend_deployable) === 1) r.is_backend_deployable = 1;
           }
         } else if (r.event_stack === 'B') {
           r.backend_run_id = r.run_id;
@@ -291,6 +292,7 @@ async function getDeploymentHistory(clientFilter) {
             if (!r.frontend_version || r.frontend_version === 'unknown') r.frontend_version = otherF.frontend_version;
             r.frontend_deployed_at = otherF.event_time || otherF.frontend_deployed_at;
             r.frontend_run_id = otherF.run_id;
+            if (Number(otherF.is_deployable_to_client) === 1) r.is_deployable_to_client = 1;
           }
         }
 
@@ -707,12 +709,16 @@ async function updateHistoryDeployableFlag(dtlId, flagValue, stackType = 'fronte
 /**
  * Get map of known run_id -> status from DTL table
  */
-async function getKnownRunsMap() {
+async function getKnownRunsMap(clientFilter = null) {
   const conn = await getConnection();
   try {
-    const res = await conn.execute(
-      `SELECT RUN_ID AS "run_id", STATUS AS "status" FROM ${DTL_TABLE_NAME} WHERE RUN_ID IS NOT NULL`
-    );
+    let sql = `SELECT RUN_ID AS "run_id", STATUS AS "status" FROM ${DTL_TABLE_NAME} WHERE RUN_ID IS NOT NULL`;
+    const binds = {};
+    if (clientFilter && clientFilter !== 'all') {
+      sql += ` AND LOWER(CLIENT_NAME) = LOWER(:clientFilter)`;
+      binds.clientFilter = clientFilter;
+    }
+    const res = await conn.execute(sql, binds);
     const map = new Map();
     for (const r of (res.rows || [])) {
       if (r.run_id) map.set(String(r.run_id), (r.status || '').toLowerCase());

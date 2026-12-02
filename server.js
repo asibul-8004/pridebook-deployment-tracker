@@ -204,13 +204,14 @@ const server = http.createServer(async (req, res) => {
         res.end(JSON.stringify({
           success: true,
           db_type: result.db_type,
-          source: 'database',
+          source: result.source || 'workflow+stage-db',
           count: rows.length,
           deployable_count: rows.filter(r => r.is_deployable_to_client === 0).length,
           issue_count: rows.filter(r => r.is_deployable_to_client === 1).length,
           latest_git: latestGit,
           data: rows,
           history: result.history || [],
+          stage_history: result.stage_history || [],
           synced_at: result.synced_at
         }, null, 2));
       } catch (err) {
@@ -232,6 +233,8 @@ const server = http.createServer(async (req, res) => {
       try {
         const clientFilter = parsedUrl.searchParams.get('client');
         const history = await db.getDeploymentHistory(clientFilter);
+        const cfLower = (clientFilter || 'all').toLowerCase();
+        const historySource = cfLower === 'stage' ? 'database' : (cfLower === 'all' ? 'workflow+stage-db' : 'workflow');
 
         res.writeHead(200, {
           'Content-Type': 'application/json',
@@ -240,7 +243,7 @@ const server = http.createServer(async (req, res) => {
         res.end(JSON.stringify({
           success: true,
           db_type: db.getActiveDbType(),
-          source: 'database',
+          source: historySource,
           count: history ? history.length : 0,
           data: history || []
         }, null, 2));

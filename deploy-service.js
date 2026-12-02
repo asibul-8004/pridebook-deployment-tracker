@@ -130,7 +130,8 @@ async function checkDeployability({ client, frontend_tag, backend_tag }) {
     };
   }
 
-  const history = await db.getDeploymentHistory();
+  // Stage history from DB is the mandatory source of truth for Frontend & Backend Deployable flags
+  const stageHistory = await db.getDeploymentHistory('stage');
   const res = {
     isStage: false,
     frontend: { deployable: true, message: '' },
@@ -139,8 +140,8 @@ async function checkDeployability({ client, frontend_tag, backend_tag }) {
 
   if (frontend_tag && frontend_tag.trim()) {
     const fTag = frontend_tag.trim();
-    const blockedF = (history || []).find(h =>
-      h.event_stack === 'F' &&
+    const blockedF = (stageHistory || []).find(h =>
+      (h.client_name || '').toLowerCase() === 'stage' &&
       h.frontend_version === fTag &&
       Number(h.is_deployable_to_client) === 1
     );
@@ -152,10 +153,10 @@ async function checkDeployability({ client, frontend_tag, backend_tag }) {
 
   if (backend_tag && backend_tag.trim()) {
     const bTag = backend_tag.trim();
-    const blockedB = (history || []).find(h =>
-      h.event_stack === 'B' &&
+    const blockedB = (stageHistory || []).find(h =>
+      (h.client_name || '').toLowerCase() === 'stage' &&
       h.backend_version === bTag &&
-      Number(h.is_deployable_to_client) === 1
+      Number(h.is_backend_deployable) === 1
     );
     if (blockedB) {
       res.backend.deployable = false;

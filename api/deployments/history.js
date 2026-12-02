@@ -12,6 +12,8 @@ module.exports = async (req, res) => {
   try {
     const client = req.query && req.query.client;
     const history = await db.getDeploymentHistory(client);
+    const cfLower = (client || 'all').toLowerCase();
+    const historySource = cfLower === 'stage' ? 'database' : (cfLower === 'all' ? 'workflow+stage-db' : 'workflow');
 
     res.setHeader('Content-Type', 'application/json');
     res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
@@ -19,7 +21,7 @@ module.exports = async (req, res) => {
     return res.status(200).json({
       success: true,
       db_type: db.getActiveDbType(),
-      source: 'database',
+      source: historySource,
       count: history ? history.length : 0,
       data: history || []
     });

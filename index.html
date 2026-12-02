@@ -1724,8 +1724,9 @@
         }
 
         syncDot.className = 'pulse-dot';
-        syncText.innerText = `Synced: ${new Date().toLocaleTimeString()} (${json.db_type || 'DB'})`;
-        if (isManual) showToast('Deployment records synced with Database & GitHub!');
+        const srcLabel = json.source === 'workflow+stage-db' ? `Workflow + ${json.db_type || 'DB'}` : (json.db_type || 'DB');
+        syncText.innerText = `Synced: ${new Date().toLocaleTimeString()} (${srcLabel})`;
+        if (isManual) showToast('Synced client workflows & Stage DB history!');
       } catch (err) {
         console.error('Fetch deployments failed:', err);
         syncDot.className = 'pulse-dot error';

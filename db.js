@@ -62,6 +62,8 @@ let mergedHistoryCache = [];
 const inMemoryStore = new Map();
 const workflowJobsCache = new Map();
 let lastSyncCheckTime = 0;
+let workflowStateCache = null;
+const WORKFLOW_CACHE_TTL_MS = 15000;
 
 function isOracleConfigured() {
   const host = (process.env.ORACLE_HOST || '').trim();
@@ -389,9 +391,91 @@ async function getAllDeployments(filters = {}) {
 }
 
 /**
- * Get deployment history from active DB (Child Table: SA_DEPLOYMENT_TRACKER_DTL)
+ * Shared helper: pair F & B events per client and deduplicate by run_id combo / version timestamp combo.
+ * Preserves is_deployable_to_client and is_backend_deployable across paired rows.
  */
-async function getDeploymentHistory(clientFilter) {
+function pairAndDeduplicateHistory(rows, masterMap = new Map()) {
+  if (!rows || rows.length === 0) return [];
+  const byClient = {};
+  for (const r of rows) {
+    const c = (r.client_name || '').toLowerCase();
+    if (!byClient[c]) byClient[c] = [];
+    byClient[c].push({ ...r });
+  }
+
+  const dedupedHistory = [];
+  for (const [cName, clientRows] of Object.entries(byClient)) {
+    clientRows.sort((a, b) => new Date(b.event_time || 0) - new Date(a.event_time || 0));
+
+    const master = masterMap.get(cName);
+    const seenRuns = new Set();
+    const seenCombos = new Set();
+
+    for (let i = 0; i < clientRows.length; i++) {
+      const r = clientRows[i];
+
+      if (r.event_stack === 'F') {
+        r.frontend_run_id = r.frontend_run_id || r.run_id;
+        r.frontend_deployed_at = r.event_time || r.frontend_deployed_at;
+        let otherB = clientRows.slice(i).find(x => x.event_stack === 'B');
+        if (!otherB) otherB = clientRows.find(x => x.event_stack === 'B');
+        if (otherB) {
+          if (!r.backend_version || r.backend_version === 'unknown') {
+            r.backend_version = otherB.backend_version;
+          }
+          r.backend_deployed_at = otherB.event_time || otherB.backend_deployed_at;
+          r.backend_run_id = otherB.backend_run_id || otherB.run_id;
+          if (Number(otherB.is_backend_deployable) === 1) r.is_backend_deployable = 1;
+        } else if (master) {
+          if (!r.backend_version || r.backend_version === 'unknown') {
+            r.backend_version = master.backend_version;
+          }
+          if (!r.backend_deployed_at) r.backend_deployed_at = master.backend_deployed_at;
+          if (!r.backend_run_id) r.backend_run_id = master.backend_run_id;
+        }
+      } else if (r.event_stack === 'B') {
+        r.backend_run_id = r.backend_run_id || r.run_id;
+        r.backend_deployed_at = r.event_time || r.backend_deployed_at;
+        let otherF = clientRows.slice(i).find(x => x.event_stack === 'F');
+        if (!otherF) otherF = clientRows.find(x => x.event_stack === 'F');
+        if (otherF) {
+          if (!r.frontend_version || r.frontend_version === 'unknown') {
+            r.frontend_version = otherF.frontend_version;
+          }
+          r.frontend_deployed_at = otherF.event_time || otherF.frontend_deployed_at;
+          r.frontend_run_id = otherF.frontend_run_id || otherF.run_id;
+          if (Number(otherF.is_deployable_to_client) === 1) r.is_deployable_to_client = 1;
+        } else if (master) {
+          if (!r.frontend_version || r.frontend_version === 'unknown') {
+            r.frontend_version = master.frontend_version;
+          }
+          if (!r.frontend_deployed_at) r.frontend_deployed_at = master.frontend_deployed_at;
+          if (!r.frontend_run_id) r.frontend_run_id = master.frontend_run_id;
+        }
+      }
+
+      const runKey = (r.frontend_run_id && r.backend_run_id)
+        ? `${cName}|${r.frontend_run_id}|${r.backend_run_id}`
+        : null;
+      const comboKey = `${cName}|${r.frontend_version || ''}|${r.backend_version || ''}|${r.frontend_deployed_at || ''}|${r.backend_deployed_at || ''}`;
+
+      if ((runKey && seenRuns.has(runKey)) || seenCombos.has(comboKey)) {
+        continue;
+      }
+      if (runKey) seenRuns.add(runKey);
+      seenCombos.add(comboKey);
+      dedupedHistory.push(r);
+    }
+  }
+
+  dedupedHistory.sort((a, b) => new Date(b.event_time || 0) - new Date(a.event_time || 0));
+  return dedupedHistory;
+}
+
+/**
+ * Get deployment history directly from active DB (Child Table: SA_DEPLOYMENT_TRACKER_DTL)
+ */
+async function getDbDeploymentHistory(clientFilter) {
   const oracle = getOracleModule();
   if (oracle) {
     try {
@@ -439,15 +523,6 @@ async function getDeploymentHistory(clientFilter) {
       const stmt = db.prepare(sql);
       const rows = stmt.all(...params);
       if (rows && rows.length > 0) {
-        // Group by client
-        const byClient = {};
-        for (const r of rows) {
-          const c = (r.client_name || '').toLowerCase();
-          if (!byClient[c]) byClient[c] = [];
-          byClient[c].push(r);
-        }
-
-        // Get master map for any missing baseline info
         const masterMap = new Map();
         try {
           const masters = db.prepare('SELECT LOWER(client_name) AS name, frontend_version, backend_version, frontend_deployed_at, backend_deployed_at, deployed_by, frontend_run_id, backend_run_id FROM SA_DEPLOYMENT_TRACKER').all();
@@ -456,78 +531,7 @@ async function getDeploymentHistory(clientFilter) {
           }
         } catch (_) {}
 
-        const dedupedHistory = [];
-
-        for (const [cName, clientRows] of Object.entries(byClient)) {
-          // Sort descending by event_time
-          clientRows.sort((a, b) => new Date(b.event_time || 0) - new Date(a.event_time || 0));
-
-          const master = masterMap.get(cName);
-          const seenRuns = new Set();
-          const seenCombos = new Set();
-
-          for (let i = 0; i < clientRows.length; i++) {
-            const r = clientRows[i];
-
-            if (r.event_stack === 'F') {
-              r.frontend_run_id = r.run_id;
-              r.frontend_deployed_at = r.event_time || r.frontend_deployed_at;
-              // Find matching B event at or before this event_time
-              let otherB = clientRows.slice(i).find(x => x.event_stack === 'B');
-              if (!otherB) otherB = clientRows.find(x => x.event_stack === 'B');
-              if (otherB) {
-                if (!r.backend_version || r.backend_version === 'unknown') {
-                  r.backend_version = otherB.backend_version;
-                }
-                r.backend_deployed_at = otherB.event_time || otherB.backend_deployed_at;
-                r.backend_run_id = otherB.run_id;
-              } else if (master) {
-                if (!r.backend_version || r.backend_version === 'unknown') {
-                  r.backend_version = master.backend_version;
-                }
-                if (!r.backend_deployed_at) r.backend_deployed_at = master.backend_deployed_at;
-                if (!r.backend_run_id) r.backend_run_id = master.backend_run_id;
-              }
-            } else if (r.event_stack === 'B') {
-              r.backend_run_id = r.run_id;
-              r.backend_deployed_at = r.event_time || r.backend_deployed_at;
-              // Find matching F event at or before this event_time
-              let otherF = clientRows.slice(i).find(x => x.event_stack === 'F');
-              if (!otherF) otherF = clientRows.find(x => x.event_stack === 'F');
-              if (otherF) {
-                if (!r.frontend_version || r.frontend_version === 'unknown') {
-                  r.frontend_version = otherF.frontend_version;
-                }
-                r.frontend_deployed_at = otherF.event_time || otherF.frontend_deployed_at;
-                r.frontend_run_id = otherF.run_id;
-              } else if (master) {
-                if (!r.frontend_version || r.frontend_version === 'unknown') {
-                  r.frontend_version = master.frontend_version;
-                }
-                if (!r.frontend_deployed_at) r.frontend_deployed_at = master.frontend_deployed_at;
-                if (!r.frontend_run_id) r.frontend_run_id = master.frontend_run_id;
-              }
-            }
-
-            // Deduplication keys:
-            // 1. Uniqueness by frontend_run_id + backend_run_id
-            const runKey = (r.frontend_run_id && r.backend_run_id) 
-              ? `${cName}|${r.frontend_run_id}|${r.backend_run_id}` 
-              : null;
-            // 2. Uniqueness by versions and deployment timestamps
-            const comboKey = `${cName}|${r.frontend_version || ''}|${r.backend_version || ''}|${r.frontend_deployed_at || ''}|${r.backend_deployed_at || ''}`;
-
-            if ((runKey && seenRuns.has(runKey)) || seenCombos.has(comboKey)) {
-              continue; // Duplicate record, skip!
-            }
-            if (runKey) seenRuns.add(runKey);
-            seenCombos.add(comboKey);
-            dedupedHistory.push(r);
-          }
-        }
-
-        dedupedHistory.sort((a, b) => new Date(b.event_time || 0) - new Date(a.event_time || 0));
-        return dedupedHistory;
+        return pairAndDeduplicateHistory(rows, masterMap);
       }
     } catch (err) {
       // In case detail table not populated yet
@@ -536,9 +540,35 @@ async function getDeploymentHistory(clientFilter) {
 
   // Fallback to memory cache
   if (clientFilter && clientFilter !== 'all') {
-    return mergedHistoryCache.filter(h => h.client_name.toLowerCase() === clientFilter.toLowerCase());
+    return mergedHistoryCache.filter(h => (h.client_name || '').toLowerCase() === clientFilter.toLowerCase());
   }
   return mergedHistoryCache;
+}
+
+/**
+ * Get deployment history:
+ * - 'stage' is ALWAYS returned from DB (has Frontend & Backend Deployable flags).
+ * - Non-stage clients are returned from GitHub Actions workflow runs.
+ * - 'all' / omitted merges DB stage history + workflow non-stage history.
+ */
+async function getDeploymentHistory(clientFilter) {
+  const normalized = (clientFilter || 'all').toLowerCase().trim();
+  if (normalized === 'stage') {
+    return await getDbDeploymentHistory('stage');
+  }
+
+  try {
+    const wfState = await fetchWorkflowState({ token: process.env.GITHUB_TOKEN || '', forceSync: false });
+    if (normalized !== 'all') {
+      return (wfState.nonStageHistory || []).filter(h => (h.client_name || '').toLowerCase() === normalized);
+    }
+    const stageHistory = await getDbDeploymentHistory('stage');
+    return [...(stageHistory || []), ...(wfState.nonStageHistory || [])]
+      .sort((a, b) => new Date(b.event_time || 0) - new Date(a.event_time || 0));
+  } catch (err) {
+    console.warn('[History Workflow Fallback]:', err.message);
+    return await getDbDeploymentHistory(clientFilter);
+  }
 }
 
 /**
@@ -774,11 +804,11 @@ function isTerminalStatus(status) {
 /**
  * Get map of known run_id -> status from database (Detail Table: SA_DEPLOYMENT_TRACKER_DTL)
  */
-async function getKnownRunsMap() {
+async function getKnownRunsMap(clientFilter = null) {
   const oracle = getOracleModule();
   if (oracle) {
     try {
-      const map = await oracle.getKnownRunsMap();
+      const map = await oracle.getKnownRunsMap(clientFilter);
       if (map && map.size > 0) return map;
     } catch (err) {
       console.warn('[Oracle Known Runs Warn]: Falling back to SQLite:', err.message);
@@ -790,7 +820,13 @@ async function getKnownRunsMap() {
   const map = new Map();
   if (db) {
     try {
-      const rows = db.prepare('SELECT run_id, status FROM SA_DEPLOYMENT_TRACKER_DTL WHERE run_id IS NOT NULL AND length(run_id) > 0').all();
+      let sql = 'SELECT run_id, status FROM SA_DEPLOYMENT_TRACKER_DTL WHERE run_id IS NOT NULL AND length(run_id) > 0';
+      const params = [];
+      if (clientFilter && clientFilter !== 'all') {
+        sql += ' AND LOWER(client_name) = LOWER(?)';
+        params.push(clientFilter);
+      }
+      const rows = db.prepare(sql).all(...params);
       for (const r of rows) {
         if (r.run_id) map.set(String(r.run_id), (r.status || '').toLowerCase());
       }
@@ -1174,147 +1210,271 @@ async function bootstrapInitialDatabase(token) {
 }
 
 /**
- * Standard Incremental DB Sync:
- * - Checks GitHub for only new runs not yet in DB, or runs with pending status.
- * - Does NOT scan entire historical runs or hit rate limits.
- * - ALWAYS returns data directly from the Database.
+ * Fetch and aggregate live client boxes, non-stage history, and stage events directly from GitHub Actions workflows.
+ * Uses a 15-second TTL cache (bypassed when forceSync = true) and workflowJobsCache for completed runs.
+ */
+async function fetchWorkflowState(options = {}) {
+  const token = options.token || process.env.GITHUB_TOKEN || '';
+  const forceSync = options.forceSync === true;
+  const now = Date.now();
+
+  if (!forceSync && workflowStateCache && (now - workflowStateCache.fetchedAt < WORKFLOW_CACHE_TTL_MS)) {
+    return workflowStateCache;
+  }
+
+  const repoF = process.env.GITHUB_FRONTEND_REPO || process.env.GITHUB_REPO || 'pride-erp-local/pride-erp-frontend';
+  const repoB = process.env.GITHUB_BACKEND_REPO || (process.env.GITHUB_REPO ? process.env.GITHUB_REPO.replace(/-frontend$/, '-backend') : '') || 'pride-erp-local/pride-erp-backend';
+
+  const [fRaw, bRaw] = await Promise.all([
+    fetchAllHistoricalWorkflowRuns({ repo: repoF, stack: 'F', token }),
+    fetchAllHistoricalWorkflowRuns({ repo: repoB, stack: 'B', token })
+  ]);
+
+  const allEvents = [...fRaw, ...bRaw]
+    .map(ev => {
+      const client = (ev.client_name || '').toLowerCase().trim();
+      const isF = ev.event_stack === 'F';
+      return {
+        client_name: client,
+        event_stack: ev.event_stack,
+        version: ev.version,
+        frontend_version: isF ? ev.version : 'unknown',
+        backend_version: !isF ? ev.version : 'unknown',
+        status: ev.status,
+        deployed_by: ev.deployed_by || 'system',
+        frontend_deployed_at: isF ? ev.event_time : null,
+        backend_deployed_at: !isF ? ev.event_time : null,
+        frontend_run_id: isF ? ev.run_id : null,
+        backend_run_id: !isF ? ev.run_id : null,
+        run_id: ev.run_id,
+        event_time: ev.event_time,
+        is_deployable_to_client: 0,
+        is_backend_deployable: 0
+      };
+    })
+    .sort((a, b) => new Date(b.event_time || 0) - new Date(a.event_time || 0));
+
+  // Build Client Boxes (Tab 1) directly from workflow events + registered clients
+  const registeredClients = loadRegisteredClientsFromDisk();
+  const clientSet = new Set(registeredClients);
+  for (const ev of allEvents) {
+    if (ev.client_name) clientSet.add(ev.client_name);
+  }
+
+  const workflowClients = [];
+  for (const client of clientSet) {
+    const clientEvents = allEvents.filter(e => e.client_name === client);
+    const latestF = clientEvents.find(e => e.event_stack === 'F');
+    const latestB = clientEvents.find(e => e.event_stack === 'B');
+    const latestAny = clientEvents[0] || null;
+
+    let status = 'pending_first_deploy';
+    if (latestAny) {
+      if ((latestF && latestF.status === 'success') || (latestB && latestB.status === 'success')) {
+        status = 'success';
+      } else {
+        status = latestAny.status || 'pending_first_deploy';
+      }
+    }
+
+    workflowClients.push({
+      id: client,
+      client_name: client,
+      frontend_version: latestF ? latestF.frontend_version : 'unknown',
+      backend_version: latestB ? latestB.backend_version : 'unknown',
+      status,
+      deployed_by: (latestAny && latestAny.deployed_by) || 'system',
+      frontend_deployed_at: latestF ? latestF.frontend_deployed_at : null,
+      backend_deployed_at: latestB ? latestB.backend_deployed_at : null,
+      frontend_run_id: latestF ? latestF.run_id : null,
+      backend_run_id: latestB ? latestB.run_id : null,
+      is_deployable_to_client: 0,
+      source: 'workflow',
+      synced_at: new Date().toISOString()
+    });
+  }
+
+  workflowClients.sort((a, b) => {
+    if (a.client_name === 'stage') return -1;
+    if (b.client_name === 'stage') return 1;
+    return a.client_name.localeCompare(b.client_name);
+  });
+
+  const nonStageEvents = allEvents.filter(e => e.client_name !== 'stage');
+  const nonStageHistory = pairAndDeduplicateHistory(nonStageEvents);
+  const stageEvents = allEvents.filter(e => e.client_name === 'stage');
+
+  workflowStateCache = {
+    workflowClients,
+    nonStageHistory,
+    stageEvents,
+    fetchedAt: now
+  };
+
+  return workflowStateCache;
+}
+
+/**
+ * Sync ONLY Stage workflow events into DB (SA_DEPLOYMENT_TRACKER_DTL & stage in SA_DEPLOYMENT_TRACKER).
+ * Never overwrites existing is_deployable_to_client or is_backend_deployable flags.
+ */
+async function syncStageEventsToDb(stageEvents) {
+  if (!stageEvents || stageEvents.length === 0) return;
+
+  const knownRunsMap = await getKnownRunsMap('stage');
+  const pendingOrNew = [];
+
+  for (const ev of stageEvents) {
+    const runIdStr = String(ev.run_id);
+    const knownStatus = knownRunsMap.get(runIdStr);
+    if (knownStatus && isTerminalStatus(knownStatus)) {
+      continue;
+    }
+    pendingOrNew.push({
+      ...ev,
+      isNew: !knownRunsMap.has(runIdStr)
+    });
+  }
+
+  if (pendingOrNew.length === 0) return;
+
+  console.log(`[Stage DB Sync] Processing ${pendingOrNew.length} new or updated stage run(s)...`);
+
+  // 1. Sync Oracle detail table if active
+  const oracle = getOracleModule();
+  if (oracle) {
+    try {
+      await oracle.syncHistoryEvents(pendingOrNew);
+    } catch (e) {
+      console.warn('[Oracle Stage Sync Warn]:', e.message);
+    }
+  }
+
+  // 2. Sync SQLite detail table
+  const db = getSqliteDb();
+  if (db) {
+    try {
+      let stageMaster = db.prepare("SELECT deployment_tracker_no FROM SA_DEPLOYMENT_TRACKER WHERE LOWER(client_name) = 'stage'").get();
+      let trackerNo = stageMaster ? stageMaster.deployment_tracker_no : null;
+      if (!trackerNo) {
+        const firstF = pendingOrNew.find(e => e.event_stack === 'F');
+        const firstB = pendingOrNew.find(e => e.event_stack === 'B');
+        trackerNo = await upsertDeployment({
+          client_name: 'stage',
+          frontend_version: firstF ? firstF.frontend_version : 'unknown',
+          backend_version: firstB ? firstB.backend_version : 'unknown',
+          status: pendingOrNew[0].status
+        });
+      }
+
+      const insertDtlStmt = db.prepare(`
+        INSERT OR IGNORE INTO SA_DEPLOYMENT_TRACKER_DTL (
+          deployment_tracker_no, client_name, event_stack, frontend_version,
+          backend_version, status, deployed_by, frontend_deployed_at,
+          backend_deployed_at, run_id, event_time, is_deployable_to_client, is_backend_deployable, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)
+      `);
+
+      const updateDtlStmt = db.prepare(`
+        UPDATE SA_DEPLOYMENT_TRACKER_DTL 
+        SET status = ?, 
+            frontend_version = CASE WHEN ? != 'unknown' THEN ? ELSE frontend_version END,
+            backend_version = CASE WHEN ? != 'unknown' THEN ? ELSE backend_version END,
+            deployed_by = ?
+        WHERE run_id = ? AND LOWER(client_name) = 'stage'
+      `);
+
+      const nowIso = new Date().toISOString();
+      // Insert chronological oldest-first so auto-increment IDs follow chronological order
+      const chronological = [...pendingOrNew].sort((a, b) => new Date(a.event_time || 0) - new Date(b.event_time || 0));
+      for (const ev of chronological) {
+        if (ev.isNew) {
+          const exists = db.prepare('SELECT deployment_tracker_dtl_no FROM SA_DEPLOYMENT_TRACKER_DTL WHERE LOWER(client_name) = ? AND event_stack = ? AND run_id = ?').get('stage', ev.event_stack, ev.run_id);
+          if (!exists) {
+            insertDtlStmt.run(
+              trackerNo,
+              'stage',
+              ev.event_stack,
+              ev.frontend_version,
+              ev.backend_version,
+              ev.status,
+              ev.deployed_by,
+              ev.frontend_deployed_at,
+              ev.backend_deployed_at,
+              ev.run_id,
+              ev.event_time,
+              nowIso
+            );
+          }
+        } else {
+          updateDtlStmt.run(ev.status, ev.frontend_version, ev.frontend_version, ev.backend_version, ev.backend_version, ev.deployed_by || 'system', ev.run_id);
+        }
+      }
+    } catch (sqliteErr) {
+      console.warn('[SQLite Stage Sync Warn]:', sqliteErr.message);
+    }
+  }
+
+  await refreshMasterClientsFromDtl(['stage']);
+}
+
+/**
+ * Hybrid Deployment Fetch & Stage DB Sync:
+ * - Client Boxes (Tab 1) & Non-Stage History come directly from GitHub Actions workflows.
+ * - Stage History syncs with DB and is ALWAYS returned from DB (preserves Frontend & Backend Deployable flags).
  */
 async function getDeploymentsWithSync(options = {}) {
   const token = options.token || process.env.GITHUB_TOKEN || '';
   const forceSync = options.forceSync === true;
   const now = Date.now();
 
-  // Rate-limit automated checks to at most once every 10 seconds unless forced
-  const shouldCheckGitHub = forceSync || (now - lastSyncCheckTime > 10000);
+  let wfState = workflowStateCache;
+  const shouldCheckGitHub = forceSync || !wfState || (now - lastSyncCheckTime > 10000);
 
   if (shouldCheckGitHub) {
     lastSyncCheckTime = now;
     try {
-      const knownRunsMap = await getKnownRunsMap();
-
-      if (knownRunsMap.size === 0) {
-        console.log('[DB Sync] Blank DB detected. Bootstrapping initial records from GitHub...');
-        await bootstrapInitialDatabase(token);
-      } else {
-        const repoF = process.env.GITHUB_FRONTEND_REPO || process.env.GITHUB_REPO || 'pride-erp-local/pride-erp-frontend';
-        const repoB = process.env.GITHUB_BACKEND_REPO || (process.env.GITHUB_REPO ? process.env.GITHUB_REPO.replace(/-frontend$/, '-backend') : '') || 'pride-erp-local/pride-erp-backend';
-
-        // Incremental: Only fetch runs not in DB or non-terminal
-        const [fNew, bNew] = await Promise.all([
-          fetchIncrementalWorkflowRuns({ repo: repoF, stack: 'F', token, knownRunsMap }),
-          fetchIncrementalWorkflowRuns({ repo: repoB, stack: 'B', token, knownRunsMap })
-        ]);
-
-        const newEvents = [...fNew, ...bNew];
-
-        if (newEvents.length > 0) {
-          console.log(`[DB Incremental Sync] Processing ${newEvents.length} new or updated run(s) from GitHub...`);
-
-          // 1. Sync Oracle detail table if active
-          const oracle = getOracleModule();
-          if (oracle) {
-            try {
-              await oracle.syncHistoryEvents(newEvents);
-            } catch (e) {
-              console.warn('[Oracle Incremental Sync Warn]:', e.message);
-            }
-          }
-
-          // 2. Sync SQLite detail table
-          const db = getSqliteDb();
-          if (db) {
-            try {
-              const masterRows = db.prepare('SELECT deployment_tracker_no, LOWER(client_name) AS name FROM SA_DEPLOYMENT_TRACKER').all();
-              const clientTrackerMap = {};
-              for (const r of masterRows) clientTrackerMap[r.name] = r.deployment_tracker_no;
-
-              const insertDtlStmt = db.prepare(`
-                INSERT OR IGNORE INTO SA_DEPLOYMENT_TRACKER_DTL (
-                  deployment_tracker_no, client_name, event_stack, frontend_version,
-                  backend_version, status, deployed_by, frontend_deployed_at,
-                  backend_deployed_at, run_id, event_time, is_deployable_to_client, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
-              `);
-
-              const updateDtlStmt = db.prepare(`
-                UPDATE SA_DEPLOYMENT_TRACKER_DTL 
-                SET status = ?, 
-                    frontend_version = CASE WHEN ? != 'unknown' THEN ? ELSE frontend_version END,
-                    backend_version = CASE WHEN ? != 'unknown' THEN ? ELSE backend_version END,
-                    deployed_by = ?
-                WHERE run_id = ?
-              `);
-
-              for (const ev of newEvents) {
-                const client = ev.client_name.toLowerCase();
-                let trackerNo = clientTrackerMap[client];
-                if (!trackerNo) {
-                  trackerNo = await upsertDeployment({
-                    client_name: client,
-                    frontend_version: ev.event_stack === 'F' ? ev.frontend_version : 'unknown',
-                    backend_version: ev.event_stack === 'B' ? ev.backend_version : 'unknown',
-                    status: ev.status
-                  });
-                  clientTrackerMap[client] = trackerNo;
-                }
-
-                if (ev.isNew) {
-                  const exists = db.prepare('SELECT deployment_tracker_dtl_no FROM SA_DEPLOYMENT_TRACKER_DTL WHERE client_name = ? AND event_stack = ? AND run_id = ?').get(ev.client_name, ev.event_stack, ev.run_id);
-                  if (!exists) {
-                    insertDtlStmt.run(
-                      trackerNo,
-                      ev.client_name,
-                      ev.event_stack,
-                      ev.frontend_version,
-                      ev.backend_version,
-                      ev.status,
-                      ev.deployed_by,
-                      ev.frontend_deployed_at,
-                      ev.backend_deployed_at,
-                      ev.run_id,
-                      ev.event_time,
-                      new Date().toISOString()
-                    );
-                  }
-                } else {
-                  updateDtlStmt.run(ev.status, ev.frontend_version, ev.frontend_version, ev.backend_version, ev.backend_version, ev.deployed_by || 'system', ev.run_id);
-                }
-              }
-            } catch (sqliteErr) {
-              console.warn('[SQLite Incremental Sync Warn]:', sqliteErr.message);
-            }
-          }
-
-          // Update master table for any affected clients
-          const affectedClients = Array.from(new Set(newEvents.map(e => e.client_name.toLowerCase())));
-          await refreshMasterClientsFromDtl(affectedClients);
-        }
-      }
+      wfState = await fetchWorkflowState({ token, forceSync });
+      await syncStageEventsToDb(wfState.stageEvents);
     } catch (err) {
-      console.warn('[DB Incremental Sync Warn]:', err.message);
+      console.warn('[Workflow/Stage Sync Warn]:', err.message);
     }
   }
 
-  // Ensure master table is populated if it ever lost sync
-  const currentMaster = await getAllDeployments();
-  const needsMasterRefresh = currentMaster.some(m => m.client_name !== 'stage' && (m.frontend_version === 'unknown' || m.status === 'pending_first_deploy'));
-  if (needsMasterRefresh) {
-    await refreshMasterClientsFromDtl();
-  }
+  // Stage History is MANDATORY from Database
+  const stageHistory = (await getDbDeploymentHistory('stage')) || [];
 
-  // 4. ALWAYS return data directly from the Database!
-  const finalDeployments = await getAllDeployments();
-  const finalHistory = await getDeploymentHistory();
+  // Fallback to DB clients only if workflow fetch failed completely
+  let clientBoxes = wfState && Array.isArray(wfState.workflowClients) && wfState.workflowClients.length > 0
+    ? wfState.workflowClients.map(c => ({ ...c }))
+    : await getAllDeployments();
+
+  // Preserve stage master deployable flag from DB if present
+  try {
+    const dbClients = await getAllDeployments({ client_name: 'stage' });
+    if (dbClients && dbClients[0]) {
+      const stageBox = clientBoxes.find(c => (c.client_name || '').toLowerCase() === 'stage');
+      if (stageBox) {
+        stageBox.is_deployable_to_client = dbClients[0].is_deployable_to_client;
+        stageBox.deployment_tracker_no = dbClients[0].deployment_tracker_no;
+      }
+    }
+  } catch (_) {}
+
+  const nonStageHistory = (wfState && Array.isArray(wfState.nonStageHistory)) ? wfState.nonStageHistory : [];
+  const combinedHistory = [...stageHistory, ...nonStageHistory]
+    .sort((a, b) => new Date(b.event_time || 0) - new Date(a.event_time || 0));
 
   return {
     success: true,
     db_type: getActiveDbType(),
-    source: 'database',
-    count: finalDeployments.length,
-    deployable_count: finalDeployments.filter(c => c.is_deployable_to_client === 0).length,
-    issue_count: finalDeployments.filter(c => c.is_deployable_to_client === 1).length,
-    data: finalDeployments,
-    history: finalHistory || [],
+    source: wfState ? 'workflow+stage-db' : 'database',
+    count: clientBoxes.length,
+    deployable_count: clientBoxes.filter(c => c.is_deployable_to_client === 0).length,
+    issue_count: clientBoxes.filter(c => c.is_deployable_to_client === 1).length,
+    data: clientBoxes,
+    history: combinedHistory,
+    stage_history: stageHistory,
     synced_at: new Date().toISOString()
   };
 }
